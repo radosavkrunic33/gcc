@@ -4852,6 +4852,12 @@ riscv_mem_ref_mul_cost (bool speed)
 }
 
 static int
+riscv_mem_ref_load_cost (bool speed)
+{
+  return speed ? COSTS_N_INSNS (tune_param->memory_cost) : COSTS_N_INSNS (1);
+}
+
+static int
 riscv_mem_ref_insns_cost (unsigned int n, bool speed)
 {
   return speed ? n * riscv_mem_ref_add_cost (speed) : COSTS_N_INSNS (n);
@@ -4876,44 +4882,66 @@ riscv_mem_ref_realize_cost (machine_mode mem_mode ATTRIBUTE_UNUSED,
 			    tree offset, bool speed)
 {
   int extra = 0;
+  bool has_base_term = base || symbol;
 
   /* Symbol references on RV need auipc+addi (medany) or similar; for medlow
-     a single addi from x0 may suffice.  Two insns is the conservative call.  */
+     a single addi from x0 may suffice.  A pure PIC symbol uses an AUIPC plus
+     GOT load instead.  */
   if (symbol)
-    extra += riscv_mem_ref_insns_cost (riscv_cmodel == CM_MEDLOW ? 1 : 2,
-				       speed);
+    {
+      if (!base && flag_pic)
+	extra += (riscv_mem_ref_insns_cost (1, speed)
+		  + riscv_mem_ref_load_cost (speed));
+      else
+	extra += riscv_mem_ref_insns_cost (riscv_cmodel == CM_MEDLOW ? 1 : 2,
+					   speed);
+    }
 
   /* IVOPTS communicates the multiplier two ways:
        - parts.step != NULL: target accepted scaled-index addressing (n/a on RV);
        - parts.index == NULL but a non-1 ratio is folded into STEP by the
 	 caller: scaled index was rejected, so we owe slli+add (or mul+add).
-     Either way, charge for the multiplier here whenever step != 1.  */
+     Either way, charge for the multiplier here whenever step != 1, and for
+     the add only when there is a base term to combine with the index.  */
   if (step && !integer_onep (step) && tree_fits_shwi_p (step))
     {
       HOST_WIDE_INT s = tree_to_shwi (step);
       bool is_pow2_small = (s == 2 || s == 4 || s == 8);
       int shift = pow2p_hwi (s) ? exact_log2 (s) : 0;
 
-      if (is_pow2_small && TARGET_ZBA)
+      if (is_pow2_small && TARGET_ZBA && has_base_term)
 	extra += riscv_mem_ref_shiftadd_cost (shift, speed);
       else if (is_pow2_small || (shift > 0 && shift < MAX_BITS_PER_WORD))
-	extra += (riscv_mem_ref_shift_cost (shift, speed)
-		  + riscv_mem_ref_add_cost (speed));
+	{
+	  extra += riscv_mem_ref_shift_cost (shift, speed);
+	  if (has_base_term)
+	    extra += riscv_mem_ref_add_cost (speed);
+	}
       else
-	extra += (riscv_mem_ref_mul_cost (speed)
-		  + riscv_mem_ref_add_cost (speed));
+	{
+	  extra += riscv_mem_ref_mul_cost (speed);
+	  if (has_base_term)
+	    extra += riscv_mem_ref_add_cost (speed);
+	}
     }
   else if (step && !integer_onep (step))
     {
       /* Non-constant scale — full multiply.  */
-      extra += (riscv_mem_ref_mul_cost (speed)
-		+ riscv_mem_ref_add_cost (speed));
+      extra += riscv_mem_ref_mul_cost (speed);
+      if (has_base_term)
+	extra += riscv_mem_ref_add_cost (speed);
     }
-  else if (index)
+  else if (index && has_base_term)
     {
       /* Unscaled index: one add.  */
       extra += riscv_mem_ref_add_cost (speed);
     }
+
+  if (!base && !symbol && index
+      && (!step || integer_onep (step)))
+    /* Index-only addresses need a register move to become the load/store
+       base register.  */
+    extra += riscv_mem_ref_add_cost (speed);
 
   /* Offset that doesn't fit in 12 bits needs a lui or split addi sequence on
      top of the base+imm12 access.  */
@@ -4933,7 +4961,6 @@ riscv_mem_ref_realize_cost (machine_mode mem_mode ATTRIBUTE_UNUSED,
      cost is zero — the load itself is already counted by TARGET_ADDRESS_COST.
      We still return 0 (not -1) so that IVOPTS uses our model end-to-end and
      does not double-count via mult_by_coeff_cost / add_cost.  */
-  (void) base;
   return extra;
 }
 
