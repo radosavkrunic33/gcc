@@ -48,6 +48,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-affine.h"
 #include "gimplify.h"
 #include "builtins.h"
+#include "hash-map.h"
 
 /* FIXME: We compute address costs using RTL.  */
 #include "tree-ssa-address.h"
@@ -506,7 +507,8 @@ move_pointer_to_base (struct mem_address *parts, aff_tree *addr)
    of PARTS.  */
 
 static void
-move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v)
+move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v,
+		       bool allow_step)
 {
   unsigned i;
   tree val = NULL_TREE;
@@ -522,6 +524,9 @@ move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v)
   if (i == addr->n)
     return;
 
+  if (!allow_step && addr->elts[i].coef != 1)
+    return;
+
   parts->index = fold_convert (sizetype, val);
   parts->step = wide_int_to_tree (sizetype, addr->elts[i].coef);
   aff_combination_remove_elt (addr, i);
@@ -530,11 +535,11 @@ move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v)
 /* Adds ELT to PARTS.  */
 
 static void
-add_to_parts (struct mem_address *parts, tree elt)
+add_to_parts (struct mem_address *parts, tree elt, bool allow_index = true)
 {
   tree type;
 
-  if (!parts->index)
+  if (allow_index && !parts->index)
     {
       parts->index = fold_convert (sizetype, elt);
       return;
@@ -552,6 +557,163 @@ add_to_parts (struct mem_address *parts, tree elt)
     parts->base = fold_build_pointer_plus (parts->base, elt);
   else
     parts->base = fold_build2 (PLUS_EXPR, type, parts->base, elt);
+}
+
+struct machine_mode_addr_space_pair
+  : typed_noop_remove<machine_mode_addr_space_pair>
+{
+  typedef machine_mode_addr_space_pair value_type;
+  typedef machine_mode_addr_space_pair compare_type;
+
+  machine_mode mode;
+  addr_space_t as;
+
+  machine_mode_addr_space_pair () = default;
+  machine_mode_addr_space_pair (machine_mode mode, addr_space_t as)
+    : mode (mode), as (as) {}
+
+  static hashval_t
+  hash (const value_type &p)
+  {
+    inchash::hash hstate;
+    hstate.add_int ((int) p.mode);
+    hstate.add_int ((int) p.as);
+    return hstate.end ();
+  }
+
+  static bool
+  equal (const value_type &p1, const compare_type &p2)
+  {
+    return p1.mode == p2.mode && p1.as == p2.as;
+  }
+
+  static void
+  mark_empty (value_type &p)
+  {
+    p.mode = MAX_MACHINE_MODE;
+    p.as = ADDR_SPACE_GENERIC;
+  }
+
+  static bool
+  is_empty (const value_type &p)
+  {
+    return p.mode == MAX_MACHINE_MODE;
+  }
+
+  static void
+  mark_deleted (value_type &p)
+  {
+    p.mode = VOIDmode;
+    p.as = ADDR_SPACE_GENERIC;
+  }
+
+  static bool
+  is_deleted (const value_type &p)
+  {
+    return p.mode == VOIDmode;
+  }
+
+  static const bool empty_zero_p = false;
+};
+
+struct addr_profile
+{
+  bool accepts_index;
+  bool accepts_step;
+  bool accepts_symbol;
+  HOST_WIDE_INT max_imm_offset;
+};
+
+static hash_map<machine_mode_addr_space_pair, addr_profile> *addr_profile_cache;
+
+static bool
+addr_profile_valid_mem_ref_p (machine_mode mode, addr_space_t as,
+			      bool symbol, bool base, bool index,
+			      HOST_WIDE_INT step, HOST_WIDE_INT offset)
+{
+  mem_address parts;
+  parts.symbol = symbol ? integer_one_node : NULL_TREE;
+  parts.base = base ? integer_one_node : NULL_TREE;
+  parts.index = index ? integer_one_node : NULL_TREE;
+  parts.step = step != 1 ? size_int (step) : NULL_TREE;
+  parts.offset = offset != 0 ? size_int (offset) : NULL_TREE;
+
+  return valid_mem_ref_p (mode, as, &parts);
+}
+
+static HOST_WIDE_INT
+addr_profile_max_imm_offset (machine_mode mode, addr_space_t as)
+{
+  if (!addr_profile_valid_mem_ref_p (mode, as, false, true, false, 1, 1))
+    return 0;
+
+  const HOST_WIDE_INT max_probe = HOST_WIDE_INT_C (1) << 20;
+  HOST_WIDE_INT low = 1;
+  HOST_WIDE_INT high = 2;
+
+  while (high < max_probe
+	 && addr_profile_valid_mem_ref_p (mode, as, false, true, false, 1,
+					  high))
+    {
+      low = high;
+      high <<= 1;
+    }
+
+  if (high >= max_probe
+      && addr_profile_valid_mem_ref_p (mode, as, false, true, false, 1,
+				       max_probe))
+    return HOST_WIDE_INT_MAX;
+
+  while (low + 1 < high)
+    {
+      HOST_WIDE_INT mid = low + (high - low) / 2;
+      if (addr_profile_valid_mem_ref_p (mode, as, false, true, false, 1,
+					mid))
+	low = mid;
+      else
+	high = mid;
+    }
+
+  return low;
+}
+
+static const addr_profile *
+get_addr_profile (machine_mode mode, addr_space_t as)
+{
+  machine_mode_addr_space_pair key (mode, as);
+  addr_profile *profile = hash_map_safe_get (addr_profile_cache, key);
+  if (profile)
+    return profile;
+
+  addr_profile new_profile;
+  new_profile.accepts_index
+    = addr_profile_valid_mem_ref_p (mode, as, false, true, true, 1, 0);
+  new_profile.accepts_step
+    = addr_profile_valid_mem_ref_p (mode, as, false, true, true, 2, 0);
+  new_profile.accepts_symbol
+    = addr_profile_valid_mem_ref_p (mode, as, true, false, false, 1, 0);
+  new_profile.max_imm_offset = addr_profile_max_imm_offset (mode, as);
+
+  hash_map_safe_put<hm_heap> (addr_profile_cache, key, new_profile);
+  return addr_profile_cache->get (key);
+}
+
+static bool
+addr_profile_offset_too_large_p (const addr_profile *profile,
+				 const poly_widest_int &offset)
+{
+  widest_int const_offset;
+
+  if (!profile || profile->max_imm_offset == HOST_WIDE_INT_MAX)
+    return false;
+
+  if (!offset.is_constant (&const_offset) || !wi::fits_shwi_p (const_offset))
+    return false;
+
+  HOST_WIDE_INT hwi_offset = const_offset.to_shwi ();
+  HOST_WIDE_INT min_offset
+    = profile->max_imm_offset ? -profile->max_imm_offset - 1 : 0;
+  return !IN_RANGE (hwi_offset, min_offset, profile->max_imm_offset);
 }
 
 /* Returns true if multiplying by RATIO is allowed in an address.  Test the
@@ -698,7 +860,16 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
 	       struct mem_address *parts, bool *var_in_base, bool speed)
 {
   tree part;
+  tree split_offset = NULL_TREE;
+  const addr_profile *profile = NULL;
+  bool allow_index = true;
   unsigned i;
+
+  if (flag_mem_ref_realize_cost)
+    {
+      profile = get_addr_profile (TYPE_MODE (type), TYPE_ADDR_SPACE (type));
+      allow_index = profile->accepts_index;
+    }
 
   parts->symbol = NULL_TREE;
   parts->base = NULL_TREE;
@@ -710,8 +881,15 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
   else
     parts->offset = NULL_TREE;
 
+  if (parts->offset && addr_profile_offset_too_large_p (profile, addr->offset))
+    {
+      split_offset = parts->offset;
+      parts->offset = NULL_TREE;
+    }
+
   /* Try to find a symbol.  */
-  move_fixed_address_to_symbol (parts, addr);
+  if (!profile || profile->accepts_symbol)
+    move_fixed_address_to_symbol (parts, addr);
 
   /* Since at the moment there is no reliable way to know how to
      distinguish between pointer and its offset, we decide if var
@@ -719,16 +897,20 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
   *var_in_base = (base_hint != NULL && parts->symbol == NULL);
   if (*var_in_base)
     *var_in_base = move_hint_to_base (type, parts, base_hint, addr);
-  else
-    move_variant_to_index (parts, addr, iv_cand);
+  else if (allow_index)
+    move_variant_to_index (parts, addr, iv_cand,
+			   !profile || profile->accepts_step);
 
   /* First move the most expensive feasible multiplication to index.  */
-  if (!parts->index)
+  if (allow_index && (!profile || profile->accepts_step) && !parts->index)
     most_expensive_mult_to_index (type, parts, addr, speed);
 
   /* Move pointer into base.  */
   if (!parts->symbol && !parts->base)
     move_pointer_to_base (parts, addr);
+
+  if (split_offset)
+    add_to_parts (parts, split_offset, allow_index);
 
   /* Then try to process the remaining elements.  */
   for (i = 0; i < addr->n; i++)
@@ -737,10 +919,10 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
       if (addr->elts[i].coef != 1)
 	part = fold_build2 (MULT_EXPR, sizetype, part,
 			    wide_int_to_tree (sizetype, addr->elts[i].coef));
-      add_to_parts (parts, part);
+      add_to_parts (parts, part, allow_index);
     }
   if (addr->rest)
-    add_to_parts (parts, fold_convert (sizetype, addr->rest));
+    add_to_parts (parts, fold_convert (sizetype, addr->rest), allow_index);
 }
 
 /* Force the PARTS to register.  */
