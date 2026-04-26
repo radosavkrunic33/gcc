@@ -4767,10 +4767,41 @@ get_address_cost (struct ivopts_data *data, struct iv_use *use,
     comp_inv = aff_combination_to_tree (aff_inv);
   if (comp_inv != NULL_TREE)
     cost = force_var_cost (data, comp_inv, inv_vars);
-  if (ratio != 1 && parts.step == NULL_TREE)
-    var_cost += mult_by_coeff_cost (ratio, addr_mode, speed);
-  if (comp_inv != NULL_TREE && parts.index == NULL_TREE)
-    var_cost += add_cost (speed, addr_mode);
+
+  /* Ask the target for an accurate cost of materializing the address shape
+     described by PARTS, including any extra arithmetic insns that the address
+     mode itself does not support.  When the target opts in, this replaces the
+     generic mult_by_coeff_cost / add_cost heuristic below, which is tuned for
+     CISC-style addressing modes and tends to misprice RISC targets.  */
+  int realize_cost = -1;
+  if (flag_mem_ref_realize_cost)
+    {
+      tree ratio_tree = (ratio != 1 && parts.step == NULL_TREE)
+			? wide_int_to_tree (type, ratio)
+			: parts.step;
+      realize_cost
+	= targetm.mem_ref_realize_cost (mem_mode, as,
+					parts.symbol, parts.base,
+					parts.index, ratio_tree,
+					parts.offset, speed);
+    }
+
+  if (realize_cost >= 0)
+    {
+      /* The hook accounts for the scaled-index / multiplier portion of the
+	 address only.  Combining a loop invariant with the IV still needs an
+	 explicit add on every target, so retain that part of the heuristic.  */
+      var_cost = comp_cost (realize_cost, 0);
+      if (comp_inv != NULL_TREE && parts.index == NULL_TREE)
+	var_cost += add_cost (speed, addr_mode);
+    }
+  else
+    {
+      if (ratio != 1 && parts.step == NULL_TREE)
+	var_cost += mult_by_coeff_cost (ratio, addr_mode, speed);
+      if (comp_inv != NULL_TREE && parts.index == NULL_TREE)
+	var_cost += add_cost (speed, addr_mode);
+    }
 
   if (comp_inv && inv_expr && !simple_inv)
     {

@@ -68,6 +68,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "cfgloop.h"
 #include "cfgrtl.h"
 #include "shrink-wrap.h"
+#include "expmed.h"
 #include "sel-sched.h"
 #include "sched-int.h"
 #include "fold-const.h"
@@ -4811,6 +4812,129 @@ riscv_address_cost (rtx addr, machine_mode mode,
       && !riscv_compressed_lw_address_p (addr))
     return riscv_address_insns (addr, mode, false) + 1;
   return riscv_address_insns (addr, mode, false);
+}
+
+/* Return true if VAL fits in the 12-bit sign-extended immediate field used by
+   plain base+offset RISC-V loads/stores.  */
+
+static bool
+riscv_offset_in_imm12_p (HOST_WIDE_INT val)
+{
+  return IN_RANGE (val, -2048, 2047);
+}
+
+/* Return costs for address arithmetic operations in word_mode.  When
+   optimizing for size, use flat instruction counts.  */
+
+static int
+riscv_mem_ref_add_cost (bool speed)
+{
+  return speed ? add_cost (speed, word_mode) : COSTS_N_INSNS (1);
+}
+
+static int
+riscv_mem_ref_shift_cost (int shift, bool speed)
+{
+  return speed ? shift_cost (speed, word_mode, shift) : COSTS_N_INSNS (1);
+}
+
+static int
+riscv_mem_ref_shiftadd_cost (int shift, bool speed)
+{
+  return speed ? shiftadd_cost (speed, word_mode, shift)
+	       : COSTS_N_INSNS (TARGET_ZBA && IN_RANGE (shift, 1, 3) ? 1 : 2);
+}
+
+static int
+riscv_mem_ref_mul_cost (bool speed)
+{
+  return speed ? mul_cost (speed, word_mode) : COSTS_N_INSNS (1);
+}
+
+static int
+riscv_mem_ref_insns_cost (unsigned int n, bool speed)
+{
+  return speed ? n * riscv_mem_ref_add_cost (speed) : COSTS_N_INSNS (n);
+}
+
+/* Implement TARGET_MEM_REF_REALIZE_COST.
+
+   The base load/store cost is reported by riscv_address_cost; this hook adds
+   the cost of any extra arithmetic insns IVOPTS would have to emit to bring
+   a complex TARGET_MEM_REF shape down to base+imm12.  Returning -1 falls back
+   to the generic IVOPTS heuristic (mult_by_coeff_cost + add_cost), which is
+   tuned for x86 and is consistently too cheap for RV's flat addressing mode.
+
+   Costs are in COSTS_N_INSNS units.  For speed, use the same per-tune expmed
+   operation costs that IVOPTS uses for the generic heuristic.  For size, use
+   flat instruction counts.  */
+
+static int
+riscv_mem_ref_realize_cost (machine_mode mem_mode ATTRIBUTE_UNUSED,
+			    addr_space_t as ATTRIBUTE_UNUSED,
+			    tree symbol, tree base, tree index, tree step,
+			    tree offset, bool speed)
+{
+  int extra = 0;
+
+  /* Symbol references on RV need auipc+addi (medany) or similar; for medlow
+     a single addi from x0 may suffice.  Two insns is the conservative call.  */
+  if (symbol)
+    extra += riscv_mem_ref_insns_cost (riscv_cmodel == CM_MEDLOW ? 1 : 2,
+				       speed);
+
+  /* IVOPTS communicates the multiplier two ways:
+       - parts.step != NULL: target accepted scaled-index addressing (n/a on RV);
+       - parts.index == NULL but a non-1 ratio is folded into STEP by the
+	 caller: scaled index was rejected, so we owe slli+add (or mul+add).
+     Either way, charge for the multiplier here whenever step != 1.  */
+  if (step && !integer_onep (step) && tree_fits_shwi_p (step))
+    {
+      HOST_WIDE_INT s = tree_to_shwi (step);
+      bool is_pow2_small = (s == 2 || s == 4 || s == 8);
+      int shift = pow2p_hwi (s) ? exact_log2 (s) : 0;
+
+      if (is_pow2_small && TARGET_ZBA)
+	extra += riscv_mem_ref_shiftadd_cost (shift, speed);
+      else if (is_pow2_small || (shift > 0 && shift < MAX_BITS_PER_WORD))
+	extra += (riscv_mem_ref_shift_cost (shift, speed)
+		  + riscv_mem_ref_add_cost (speed));
+      else
+	extra += (riscv_mem_ref_mul_cost (speed)
+		  + riscv_mem_ref_add_cost (speed));
+    }
+  else if (step && !integer_onep (step))
+    {
+      /* Non-constant scale — full multiply.  */
+      extra += (riscv_mem_ref_mul_cost (speed)
+		+ riscv_mem_ref_add_cost (speed));
+    }
+  else if (index)
+    {
+      /* Unscaled index: one add.  */
+      extra += riscv_mem_ref_add_cost (speed);
+    }
+
+  /* Offset that doesn't fit in 12 bits needs a lui or split addi sequence on
+     top of the base+imm12 access.  */
+  if (offset && tree_fits_shwi_p (offset))
+    {
+      HOST_WIDE_INT off = tree_to_shwi (offset);
+      if (!riscv_offset_in_imm12_p (off))
+	extra += riscv_mem_ref_add_cost (speed);
+    }
+  else if (offset)
+    {
+      /* Non-constant offset: assume one insn to materialize.  */
+      extra += riscv_mem_ref_add_cost (speed);
+    }
+
+  /* If nothing about the address shape needs extra arithmetic, the materialize
+     cost is zero — the load itself is already counted by TARGET_ADDRESS_COST.
+     We still return 0 (not -1) so that IVOPTS uses our model end-to-end and
+     does not double-count via mult_by_coeff_cost / add_cost.  */
+  (void) base;
+  return extra;
 }
 
 /* Implement TARGET_INSN_COST.  We factor in the branch cost in the cost
@@ -16011,6 +16135,9 @@ riscv_memtag_tag_bitsize ()
 #define TARGET_RTX_COSTS riscv_rtx_costs
 #undef TARGET_ADDRESS_COST
 #define TARGET_ADDRESS_COST riscv_address_cost
+
+#undef TARGET_MEM_REF_REALIZE_COST
+#define TARGET_MEM_REF_REALIZE_COST riscv_mem_ref_realize_cost
 #undef TARGET_INSN_COST
 #define TARGET_INSN_COST riscv_insn_cost
 

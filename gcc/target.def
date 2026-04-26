@@ -4108,6 +4108,27 @@ processed, and false when @code{rtx_cost} should recurse.",
  bool, (rtx x, machine_mode mode, int outer_code, int opno, int *total, bool speed),
  hook_bool_rtx_mode_int_int_intp_bool_false)
 
+/* Compute the additional cost of materializing the address described
+   by SYMBOL/BASE/INDEX/STEP/OFFSET on top of the base load/store cost
+   reported by TARGET_ADDRESS_COST.  Used by IVOPTS to score candidates
+   on RISC-style targets where address shapes that valid_mem_ref_p
+   accepts may still expand to extra arithmetic insns.  Return -1 to
+   fall back to the generic mult_by_coeff_cost/add_cost heuristic.  */
+DEFHOOK
+(mem_ref_realize_cost,
+ "Compute the additional cost (in @code{COSTS_N_INSNS} units) of materializing\n\
+the address described by @var{symbol}, @var{base}, @var{index}, @var{step},\n\
+@var{offset} on top of the base load/store cost reported by\n\
+@code{TARGET_ADDRESS_COST}.  This hook is consulted by the IVOPTS pass when\n\
+scoring candidates and gives RISC-style targets a way to override the generic\n\
+@code{mult_by_coeff_cost}/@code{add_cost} heuristic with a more accurate\n\
+per-uarch model.  Return @code{-1} to fall back to the generic heuristic\n\
+(this is the default).",
+ int, (machine_mode mem_mode, addr_space_t as,
+       tree symbol, tree base, tree index, tree step, tree offset,
+       bool speed),
+ default_mem_ref_realize_cost)
+
 /* Compute the cost of X, used as an address.  Never called with
    invalid addresses.  */
 DEFHOOK

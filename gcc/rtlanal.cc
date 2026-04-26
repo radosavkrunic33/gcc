@@ -4677,6 +4677,17 @@ default_address_cost (rtx x, machine_mode, addr_space_t, bool speed)
 {
   return rtx_cost (x, Pmode, MEM, 0, speed);
 }
+
+/* Default implementation of TARGET_MEM_REF_REALIZE_COST.  Returns -1 so that
+   IVOPTS uses its generic mult_by_coeff_cost/add_cost heuristic.  Targets
+   that want a more accurate model override this hook.  */
+
+int
+default_mem_ref_realize_cost (machine_mode, addr_space_t,
+			      tree, tree, tree, tree, tree, bool)
+{
+  return -1;
+}
 
 
 unsigned HOST_WIDE_INT

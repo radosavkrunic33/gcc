@@ -7433,6 +7433,17 @@ should probably only be given to addresses with different numbers of
 registers on machines with lots of registers.
 @end deftypefn
 
+@deftypefn {Target Hook} int TARGET_MEM_REF_REALIZE_COST (machine_mode @var{mem_mode}, addr_space_t @var{as}, tree @var{symbol}, tree @var{base}, tree @var{index}, tree @var{step}, tree @var{offset}, bool @var{speed})
+Compute the additional cost (in @code{COSTS_N_INSNS} units) of materializing
+the address described by @var{symbol}, @var{base}, @var{index}, @var{step},
+@var{offset} on top of the base load/store cost reported by
+@code{TARGET_ADDRESS_COST}.  This hook is consulted by the IVOPTS pass when
+scoring candidates and gives RISC-style targets a way to override the generic
+@code{mult_by_coeff_cost}/@code{add_cost} heuristic with a more accurate
+per-uarch model.  Return @code{-1} to fall back to the generic heuristic
+(this is the default).
+@end deftypefn
+
 @deftypefn {Target Hook} int TARGET_INSN_COST (rtx_insn *@var{insn}, bool @var{speed})
 This target hook describes the relative costs of RTL instructions.
 

@@ -2295,6 +2295,12 @@ fivopts
 Common Var(flag_ivopts) Init(1) Optimization
 Optimize induction variables on trees.
 
+fmem-ref-realize-cost
+Common Var(flag_mem_ref_realize_cost) Init(0) Optimization
+Let TARGET_MEM_REF_REALIZE_COST override the IVOPTS heuristic for the cost
+of materializing complex memory addresses.  Helps RISC-style targets
+(RISC-V, MIPS) pick better induction-variable candidates.
+
 fjump-tables
 Common Var(flag_jump_tables) Init(0) Optimization
 Use jump tables for sufficiently large switch statements.
