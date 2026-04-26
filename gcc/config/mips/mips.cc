@@ -4803,6 +4803,144 @@ mips_rtx_costs (rtx x, machine_mode mode, int outer_code,
 
 /* Implement TARGET_ADDRESS_COST.  */
 
+static bool
+mips_mem_ref_offset_in_imm16_p (HOST_WIDE_INT val)
+{
+  return IN_RANGE (val, -32768, 32767);
+}
+
+static int
+mips_mem_ref_add_cost (bool speed ATTRIBUTE_UNUSED)
+{
+  return COSTS_N_INSNS (1);
+}
+
+static int
+mips_mem_ref_shift_cost (bool speed ATTRIBUTE_UNUSED)
+{
+  return COSTS_N_INSNS (1);
+}
+
+static int
+mips_mem_ref_mul_cost (bool speed)
+{
+  if (!speed)
+    return COSTS_N_INSNS (1);
+
+  return Pmode == DImode ? mips_cost->int_mult_di : mips_cost->int_mult_si;
+}
+
+static int
+mips_mem_ref_load_cost (bool speed)
+{
+  return speed ? COSTS_N_INSNS (mips_cost->memory_latency) : COSTS_N_INSNS (1);
+}
+
+static int
+mips_mem_ref_insns_cost (unsigned int n, bool speed ATTRIBUTE_UNUSED)
+{
+  return COSTS_N_INSNS (n);
+}
+
+static int
+mips_mem_ref_large_offset_cost (HOST_WIDE_INT offset, bool has_base_term,
+				bool speed)
+{
+  unsigned int insns;
+
+  if (has_base_term)
+    /* Materialize the high part and add it to the base; the load/store can
+       usually consume the low 16-bit offset.  */
+    insns = 2;
+  else
+    /* A pure constant address needs LUI, plus ORI/ADDIU when the low part
+       is nonzero.  */
+    insns = (offset & 0xffff) == 0 ? 1 : 2;
+
+  return mips_mem_ref_insns_cost (insns, speed);
+}
+
+static int
+mips_mem_ref_symbol_cost (bool speed)
+{
+  enum mips_symbol_type symbol_type;
+  int insns;
+
+  if (flag_pic)
+    {
+      symbol_type = SYMBOL_GOT_DISP;
+      insns = mips_symbol_insns (symbol_type, MAX_MACHINE_MODE);
+      if (insns > 0)
+	return mips_mem_ref_insns_cost (insns, speed);
+
+      return mips_mem_ref_load_cost (speed);
+    }
+
+  symbol_type = SYMBOL_ABSOLUTE;
+  insns = mips_symbol_insns (symbol_type, MAX_MACHINE_MODE);
+  if (insns > 0)
+    return mips_mem_ref_insns_cost (insns, speed);
+
+  return mips_mem_ref_insns_cost (ABI_HAS_64BIT_SYMBOLS ? 6 : 2, speed);
+}
+
+/* Implement TARGET_MEM_REF_REALIZE_COST.
+
+   MIPS load/store addressing is a base register plus a signed 16-bit
+   immediate.  This hook reports the extra arithmetic needed to reduce more
+   complex TARGET_MEM_REF shapes to that form.  */
+
+static int
+mips_mem_ref_realize_cost (machine_mode mem_mode ATTRIBUTE_UNUSED,
+			   addr_space_t as ATTRIBUTE_UNUSED,
+			   tree symbol, tree base, tree index, tree step,
+			   tree offset, bool speed)
+{
+  int extra = 0;
+  bool has_base_term = base || symbol;
+
+  if (symbol)
+    extra += mips_mem_ref_symbol_cost (speed);
+
+  if (step && !integer_onep (step) && tree_fits_shwi_p (step))
+    {
+      HOST_WIDE_INT scale = tree_to_shwi (step);
+      int shift = scale > 0 && pow2p_hwi (scale) ? exact_log2 (scale) : 0;
+
+      if (shift > 0 && shift < MAX_BITS_PER_WORD)
+	extra += mips_mem_ref_shift_cost (speed);
+      else
+	extra += mips_mem_ref_mul_cost (speed);
+
+      /* Classic MIPS has no scaled-index address.  The shifted or
+	 multiplied index must be added to the base register.  */
+      extra += mips_mem_ref_add_cost (speed);
+    }
+  else if (step && !integer_onep (step))
+    {
+      extra += mips_mem_ref_mul_cost (speed);
+      extra += mips_mem_ref_add_cost (speed);
+    }
+  else if (index && has_base_term)
+    extra += mips_mem_ref_add_cost (speed);
+
+  if (!base && !symbol && index
+      && (!step || integer_onep (step)))
+    extra += mips_mem_ref_add_cost (speed);
+
+  if (offset && tree_fits_shwi_p (offset))
+    {
+      HOST_WIDE_INT off = tree_to_shwi (offset);
+      if (!mips_mem_ref_offset_in_imm16_p (off))
+	extra += mips_mem_ref_large_offset_cost (off, has_base_term || index,
+						 speed);
+    }
+  else if (offset)
+    extra += mips_mem_ref_insns_cost (2, speed);
+
+  return extra;
+}
+
 static int
 mips_address_cost (rtx addr, machine_mode mode,
 		   addr_space_t as ATTRIBUTE_UNUSED,
@@ -23440,6 +23578,8 @@ mips_print_patchable_function_entry (FILE *file ATTRIBUTE_UNUSED,
 #define TARGET_MEMORY_MOVE_COST mips_memory_move_cost
 #undef TARGET_RTX_COSTS
 #define TARGET_RTX_COSTS mips_rtx_costs
+#undef TARGET_MEM_REF_REALIZE_COST
+#define TARGET_MEM_REF_REALIZE_COST mips_mem_ref_realize_cost
 #undef TARGET_ADDRESS_COST
 #define TARGET_ADDRESS_COST mips_address_cost
 #undef  TARGET_INSN_COST
