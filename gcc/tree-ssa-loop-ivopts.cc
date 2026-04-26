@@ -4774,15 +4774,21 @@ get_address_cost (struct ivopts_data *data, struct iv_use *use,
      generic mult_by_coeff_cost / add_cost heuristic below, which is tuned for
      CISC-style addressing modes and tends to misprice RISC targets.  */
   int realize_cost = -1;
+  int heuristic_mult_cost = 0;
+  int heuristic_add_cost = 0;
+  tree realize_step = parts.step;
+  if (ratio != 1 && parts.step == NULL_TREE)
+    heuristic_mult_cost = mult_by_coeff_cost (ratio, addr_mode, speed);
+  if (comp_inv != NULL_TREE && parts.index == NULL_TREE)
+    heuristic_add_cost = add_cost (speed, addr_mode);
   if (flag_mem_ref_realize_cost)
     {
-      tree ratio_tree = (ratio != 1 && parts.step == NULL_TREE)
-			? wide_int_to_tree (type, ratio)
-			: parts.step;
+      if (ratio != 1 && parts.step == NULL_TREE)
+	realize_step = wide_int_to_tree (type, ratio);
       realize_cost
 	= targetm.mem_ref_realize_cost (mem_mode, as,
 					parts.symbol, parts.base,
-					parts.index, ratio_tree,
+					parts.index, realize_step,
 					parts.offset, speed);
     }
 
@@ -4792,16 +4798,29 @@ get_address_cost (struct ivopts_data *data, struct iv_use *use,
 	 address only.  Combining a loop invariant with the IV still needs an
 	 explicit add on every target, so retain that part of the heuristic.  */
       var_cost = comp_cost (realize_cost, 0);
-      if (comp_inv != NULL_TREE && parts.index == NULL_TREE)
-	var_cost += add_cost (speed, addr_mode);
+      if (heuristic_add_cost != 0)
+	var_cost += heuristic_add_cost;
     }
   else
     {
-      if (ratio != 1 && parts.step == NULL_TREE)
-	var_cost += mult_by_coeff_cost (ratio, addr_mode, speed);
-      if (comp_inv != NULL_TREE && parts.index == NULL_TREE)
-	var_cost += add_cost (speed, addr_mode);
+      if (heuristic_mult_cost != 0)
+	var_cost += heuristic_mult_cost;
+      if (heuristic_add_cost != 0)
+	var_cost += heuristic_add_cost;
     }
+
+  if (flag_mem_ref_realize_cost
+      && dump_file
+      && (dump_flags & TDF_DETAILS))
+    fprintf (dump_file,
+	     "realize cost: hook=%d (heuristic would be: mult=%d add=%d) "
+	     "final=%" PRId64 " shape={sym=%d base=%d idx=%d "
+	     "step=%s off=%s}\n",
+	     realize_cost, heuristic_mult_cost, heuristic_add_cost,
+	     var_cost.cost, parts.symbol != NULL_TREE,
+	     parts.base != NULL_TREE, parts.index != NULL_TREE,
+	     realize_step != NULL_TREE ? "yes" : "no",
+	     parts.offset != NULL_TREE ? "yes" : "no");
 
   if (comp_inv && inv_expr && !simple_inv)
     {
