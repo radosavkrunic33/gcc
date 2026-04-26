@@ -848,12 +848,12 @@ most_expensive_mult_to_index (tree type, struct mem_address *parts,
    iv candidate used in ADDR.  Store true to VAR_IN_BASE if variant
    part of address is split to PARTS.base.
 
-   TODO -- be more clever about the distribution of the elements of ADDR
-   to PARTS.  Some architectures do not support anything but single
-   register in address, possibly with a small integer offset; while
-   create_mem_ref will simplify the address to an acceptable shape
-   later, it would be more efficient to know that asking for complicated
-   addressing modes is useless.  */
+   For -fmem-ref-realize-cost, probe the target's accepted address shape
+   before distributing ADDR to PARTS.  This avoids asking for unsupported
+   indexed, scaled, symbolic, or overlarge-offset forms on targets that
+   only support a single register plus a small integer offset.  The generic
+   path still relies on create_mem_ref to simplify unsupported shapes, so
+   making the profile unconditional is left as future work.  */
 
 static void
 addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
