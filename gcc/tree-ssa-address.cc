@@ -507,8 +507,7 @@ move_pointer_to_base (struct mem_address *parts, aff_tree *addr)
    of PARTS.  */
 
 static void
-move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v,
-		       bool allow_step)
+move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v)
 {
   unsigned i;
   tree val = NULL_TREE;
@@ -524,9 +523,6 @@ move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v,
   if (i == addr->n)
     return;
 
-  if (!allow_step && addr->elts[i].coef != 1)
-    return;
-
   parts->index = fold_convert (sizetype, val);
   parts->step = wide_int_to_tree (sizetype, addr->elts[i].coef);
   aff_combination_remove_elt (addr, i);
@@ -535,11 +531,11 @@ move_variant_to_index (struct mem_address *parts, aff_tree *addr, tree v,
 /* Adds ELT to PARTS.  */
 
 static void
-add_to_parts (struct mem_address *parts, tree elt, bool allow_index = true)
+add_to_parts (struct mem_address *parts, tree elt)
 {
   tree type;
 
-  if (allow_index && !parts->index)
+  if (!parts->index)
     {
       parts->index = fold_convert (sizetype, elt);
       return;
@@ -860,7 +856,6 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
 	       struct mem_address *parts, bool *var_in_base, bool speed)
 {
   tree part;
-  tree split_offset = NULL_TREE;
   const addr_profile *profile = NULL;
   bool allow_index = true;
   unsigned i;
@@ -881,11 +876,22 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
   else
     parts->offset = NULL_TREE;
 
-  if (parts->offset && addr_profile_offset_too_large_p (profile, addr->offset))
+  // If it enters here, the addressing mode is base + offset
+  // In this func base' = base_inv + index*step(base_var)
+  // In create_mem_ref it'll combinded in base + offset mode
+  if (profile && !allow_index && !profile->accepts_symbol){
+    move_variant_to_index (parts, addr, iv_cand);
+    for (i = 0; i < addr->n; i++)
     {
-      split_offset = parts->offset;
-      parts->offset = NULL_TREE;
+      part = fold_convert (sizetype, addr->elts[i].val);
+      if (addr->elts[i].coef != 1)
+	part = fold_build2 (MULT_EXPR, sizetype, part,
+			    wide_int_to_tree (sizetype, addr->elts[i].coef));
+      add_to_parts (parts, part);
     }
+    *var_in_base = false;
+    return;
+  }
 
   /* Try to find a symbol.  */
   if (!profile || profile->accepts_symbol)
@@ -897,20 +903,16 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
   *var_in_base = (base_hint != NULL && parts->symbol == NULL);
   if (*var_in_base)
     *var_in_base = move_hint_to_base (type, parts, base_hint, addr);
-  else if (allow_index)
-    move_variant_to_index (parts, addr, iv_cand,
-			   !profile || profile->accepts_step);
+  else
+    move_variant_to_index (parts, addr, iv_cand);
 
   /* First move the most expensive feasible multiplication to index.  */
-  if (allow_index && (!profile || profile->accepts_step) && !parts->index)
+  if (!parts->index)
     most_expensive_mult_to_index (type, parts, addr, speed);
 
   /* Move pointer into base.  */
   if (!parts->symbol && !parts->base)
     move_pointer_to_base (parts, addr);
-
-  if (split_offset)
-    add_to_parts (parts, split_offset, allow_index);
 
   /* Then try to process the remaining elements.  */
   for (i = 0; i < addr->n; i++)
@@ -919,10 +921,10 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
       if (addr->elts[i].coef != 1)
 	part = fold_build2 (MULT_EXPR, sizetype, part,
 			    wide_int_to_tree (sizetype, addr->elts[i].coef));
-      add_to_parts (parts, part, allow_index);
+      add_to_parts (parts, part);
     }
   if (addr->rest)
-    add_to_parts (parts, fold_convert (sizetype, addr->rest), allow_index);
+    add_to_parts (parts, fold_convert (sizetype, addr->rest));
 }
 
 /* Force the PARTS to register.  */
