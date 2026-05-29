@@ -4726,7 +4726,18 @@ get_address_cost (struct ivopts_data *data, struct iv_use *use,
 	    }
 	}
       else
-	parts.index = NULL_TREE;
+      {
+      parts.index = NULL_TREE;
+      if (maybe_ne (aff_inv->offset, 0))
+          {
+            parts.offset = wide_int_to_tree (sizetype, aff_inv->offset);
+            /* Addressing mode "base + index [<< scale] + offset".  */
+            if (!valid_mem_ref_p (mem_mode, as, &parts, code))
+        parts.offset = NULL_TREE;
+            else
+        aff_inv->offset = 0;
+          }
+      }
     }
   else
     {
