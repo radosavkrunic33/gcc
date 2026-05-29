@@ -871,7 +871,7 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
   parts->index = NULL_TREE;
   parts->step = NULL_TREE;
 
-  if (maybe_ne (addr->offset, 0))
+  if (maybe_ne (addr->offset, 0) && !addr_profile_offset_too_large_p (profile, addr->offset))
     parts->offset = wide_int_to_tree (sizetype, addr->offset);
   else
     parts->offset = NULL_TREE;
@@ -907,7 +907,7 @@ addr_to_parts (tree type, aff_tree *addr, tree iv_cand, tree base_hint,
     move_variant_to_index (parts, addr, iv_cand);
 
   /* First move the most expensive feasible multiplication to index.  */
-  if (!parts->index)
+  if (allow_index && !parts->index)
     most_expensive_mult_to_index (type, parts, addr, speed);
 
   /* Move pointer into base.  */
